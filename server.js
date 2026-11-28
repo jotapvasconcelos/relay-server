@@ -1,18 +1,28 @@
+
 const WebSocket = require("ws")
+const { randomUUID } = require("crypto")
 
 const PORT = process.env.PORT || 8080
 const server = new WebSocket.Server({ port: PORT })
 
 const salas = {}
 
+const SKINS_VALIDAS = ["green", "pink", "white"]
+
 function gerarCodigo() {
     const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
     let codigo = ""
+
     for (let i = 0; i < 6; i++) {
         codigo += chars[Math.floor(Math.random() * chars.length)]
     }
+
     if (salas[codigo]) return gerarCodigo()
     return codigo
+}
+
+function validarSkin(skin) {
+    return SKINS_VALIDAS.includes(skin) ? skin : "green"
 }
 
 function enviar(ws, dados) {
@@ -29,83 +39,144 @@ function broadcast(sala, dados, exceto = null) {
     })
 }
 
+function dadosJogador(jogador) {
+    return {
+        id: jogador.id,
+        apelido: jogador.apelido,
+        skin: jogador.skin
+    }
+}
+
 server.on("connection", (ws) => {
     ws.sala = null
+    ws.id = randomUUID()
     ws.apelido = "Jogador"
-    ws.id = ""
+    ws.skin = "green"
 
-    console.log("🟢 Novo cliente conectado")
+    console.log("🟢 Novo cliente conectado:", ws.id)
 
     ws.on("message", (msg) => {
         let data
+
         try {
             data = JSON.parse(msg)
         } catch (e) {
-            console.log("❌ Mensagem inválida:", msg)
+            console.log("❌ Mensagem inválida")
             return
         }
-
-        console.log("📨 Recebido:", data)
 
         switch (data.tipo) {
 
             case "criar": {
                 const codigo = gerarCodigo()
+
+                ws.apelido = String(data.apelido || "Jogador").slice(0, 20)
+                ws.skin = validarSkin(data.skin)
+
                 salas[codigo] = {
                     jogadores: [ws],
                     host: ws
                 }
+
                 ws.sala = codigo
-                ws.apelido = data.apelido || "Jogador"
 
                 enviar(ws, {
                     tipo: "sala_criada",
                     codigo: codigo,
+                    id: ws.id,
+                    skin: ws.skin,
                     mensagem: "Sala criada com sucesso!"
                 })
 
-                console.log(`🎮 Sala criada: ${codigo} | Host: ${ws.apelido}`)
+                console.log(`🎮 Sala criada: ${codigo} | ${ws.apelido} | ${ws.skin}`)
                 break
             }
 
             case "entrar": {
-                const codigo = data.codigo?.toUpperCase()
+                const codigo = String(data.codigo || "").toUpperCase()
                 const sala = salas[codigo]
 
                 if (!sala) {
-                    enviar(ws, { tipo: "erro", mensagem: "Sala não encontrada!" })
+                    enviar(ws, {
+                        tipo: "erro",
+                        mensagem: "Sala não encontrada!"
+                    })
                     return
                 }
 
                 if (sala.jogadores.length >= 4) {
-                    enviar(ws, { tipo: "erro", mensagem: "Sala cheia!" })
+                    enviar(ws, {
+                        tipo: "erro",
+                        mensagem: "Sala cheia!"
+                    })
                     return
                 }
 
-                sala.jogadores.push(ws)
-                ws.sala = codigo
-                ws.apelido = data.apelido || "Jogador"
+                if (ws.sala) {
+                    enviar(ws, {
+                        tipo: "erro",
+                        mensagem: "Você já está em uma sala!"
+                    })
+                    return
+                }
 
+                ws.apelido = String(data.apelido || "Jogador").slice(0, 20)
+                ws.skin = validarSkin(data.skin)
+                ws.sala = codigo
+
+                // Guarda os jogadores que já estavam na sala
+                const jogadoresExistentes = sala.jogadores.map(dadosJogador)
+
+                sala.jogadores.push(ws)
+
+                // Confirma a entrada do novo jogador
                 enviar(ws, {
                     tipo: "entrou_na_sala",
                     codigo: codigo,
+                    id: ws.id,
+                    skin: ws.skin,
                     total: sala.jogadores.length,
                     mensagem: "Você entrou na sala!"
                 })
 
+                // Envia os jogadores existentes para o novo jogador
+                enviar(ws, {
+                    tipo: "jogadores_iniciais",
+                    jogadores: jogadoresExistentes
+                })
+
+                // Avisa os jogadores antigos sobre o novo jogador
                 broadcast(sala, {
                     tipo: "jogador_entrou",
+                    id: ws.id,
                     apelido: ws.apelido,
+                    skin: ws.skin,
                     total: sala.jogadores.length
                 }, ws)
 
-                console.log(`👤 ${ws.apelido} entrou: ${codigo} | Total: ${sala.jogadores.length}`)
+                console.log(`👤 ${ws.apelido} entrou: ${codigo} | Skin: ${ws.skin}`)
                 break
             }
 
-            // ✅ NOVO: Relay join
+            // Atualização de movimento e animação
+            case "movimento": {
+                const sala = salas[ws.sala]
+                if (!sala) return
+
+                if (!data.dados || typeof data.dados !== "object") return
+
+                broadcast(sala, {
+                    tipo: "estado_jogador",
+                    id: ws.id,
+                    dados: data.dados
+                }, ws)
+
+                break
+            }
+
+            // Relay mantido
             case "relay_join": {
-                const codigo = data.codigo?.toUpperCase()
+                const codigo = String(data.codigo || "").toUpperCase()
                 const sala = salas[codigo]
 
                 if (!sala) {
@@ -116,9 +187,11 @@ server.on("connection", (ws) => {
                     return
                 }
 
+                if (ws.sala && ws.sala !== codigo) return
+
                 ws.sala = codigo
-                ws.apelido = data.apelido || "Jogador"
-                ws.id = data.id || ""
+                ws.apelido = String(data.apelido || "Jogador").slice(0, 20)
+                ws.skin = validarSkin(data.skin)
 
                 if (!sala.jogadores.includes(ws)) {
                     sala.jogadores.push(ws)
@@ -129,21 +202,18 @@ server.on("connection", (ws) => {
                     mensagem: "Relay conectado!"
                 })
 
-                console.log(`🔗 Relay join: ${ws.apelido} na sala ${codigo}`)
                 break
             }
 
             case "relay": {
                 const sala = salas[ws.sala]
-                if (!sala) {
-                    console.log(`⚠️ Relay sem sala: ${ws.apelido}`)
-                    return
-                }
+                if (!sala) return
 
                 broadcast(sala, {
                     tipo: "relay",
                     dados: data.dados
                 }, ws)
+
                 break
             }
 
@@ -156,6 +226,7 @@ server.on("connection", (ws) => {
                     de: ws.apelido,
                     mensagem: data.mensagem
                 })
+
                 break
             }
 
@@ -164,7 +235,12 @@ server.on("connection", (ws) => {
                 if (!sala) return
 
                 const lista = sala.jogadores.map((j) => j.apelido)
-                enviar(ws, { tipo: "lista_jogadores", jogadores: lista })
+
+                enviar(ws, {
+                    tipo: "lista_jogadores",
+                    jogadores: lista
+                })
+
                 break
             }
 
@@ -178,27 +254,32 @@ server.on("connection", (ws) => {
 
         if (!ws.sala || !salas[ws.sala]) return
 
-        const sala = salas[ws.sala]
+        const codigo = ws.sala
+        const sala = salas[codigo]
+
         sala.jogadores = sala.jogadores.filter((j) => j !== ws)
 
         broadcast(sala, {
             tipo: "jogador_saiu",
+            id: ws.id,
             apelido: ws.apelido,
             total: sala.jogadores.length
         })
 
         if (sala.jogadores.length === 0) {
-            delete salas[ws.sala]
-            console.log(`🗑️ Sala deletada: ${ws.sala}`)
+            delete salas[codigo]
+            console.log(`🗑️ Sala deletada: ${codigo}`)
             return
         }
 
         if (sala.host === ws) {
             sala.host = sala.jogadores[0]
+
             enviar(sala.host, {
                 tipo: "voce_e_o_host",
                 mensagem: "Você agora é o host!"
             })
+
             console.log(`👑 Novo host: ${sala.host.apelido}`)
         }
     })
